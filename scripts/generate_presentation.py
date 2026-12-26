@@ -1366,3 +1366,4 @@ os.makedirs(output_dir, exist_ok=True)
 output_path = os.path.join(output_dir, "GeoAgri_AI_CSE471_Presentation.pptx")
 prs.save(output_path)
 print(f"SUCCESS: Presentation generated at: {output_path}")
+

@@ -112,11 +112,22 @@ def _load_models():
     erosion = None
     erosion_model_path = None
     try:
-        erosion_model_path = _resolve_erosion_model_path()
-        erosion = joblib.load(erosion_model_path)
+        native_json = os.path.join(ROOT, "artifacts", "terrain_erosion_v2", "erosion_model_native.json")
+        if os.path.exists(native_json):
+            import xgboost as xgb
+            erosion = xgb.XGBClassifier()
+            erosion.load_model(native_json)
+            erosion_model_path = native_json
+        else:
+            erosion_model_path = _resolve_erosion_model_path()
+            erosion = joblib.load(erosion_model_path)
     except Exception:
-        erosion = None
-        erosion_model_path = None
+        try:
+            erosion_model_path = _resolve_erosion_model_path()
+            erosion = joblib.load(erosion_model_path)
+        except Exception:
+            erosion = None
+            erosion_model_path = None
 
     # Safe Model Registry Integration (Phase 6)
     # Production model is retained by default; candidate model requires explicit GEOAGRI_VISION_SLOT

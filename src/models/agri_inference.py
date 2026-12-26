@@ -61,19 +61,26 @@ _MODEL_REGISTRY_CACHE = {}
 _CROP_KB_CACHE = None
 
 
+def _has_crop_model_file(model_dir: str) -> bool:
+    return (
+        os.path.exists(os.path.join(model_dir, "crop_model.pkl"))
+        or os.path.exists(os.path.join(model_dir, "crop_model_v6.json"))
+    )
+
+
 def get_model_dir(version: Optional[str] = None) -> Tuple[str, str]:
     """Resolves model directory and actual version string with graceful fallback."""
     req_v = (version or DEFAULT_CROP_MODEL_VERSION).strip().lower()
     cand_dir = os.path.join(ROOT, "models", "crop", req_v)
-    if os.path.exists(cand_dir) and os.path.exists(os.path.join(cand_dir, "crop_model.pkl")):
+    if os.path.exists(cand_dir) and _has_crop_model_file(cand_dir):
         return cand_dir, req_v
     # Graceful fallback: return v1 default baseline on unknown version
     fallback_dir = os.path.join(ROOT, "models", "crop", "v1")
-    if os.path.exists(fallback_dir) and os.path.exists(os.path.join(fallback_dir, "crop_model.pkl")):
+    if os.path.exists(fallback_dir) and _has_crop_model_file(fallback_dir):
         return fallback_dir, "v1"
-    for fb in ["v5", "v4", "v3", "v2"]:
+    for fb in ["v6", "v5", "v4", "v3", "v2"]:
         fb_dir = os.path.join(ROOT, "models", "crop", fb)
-        if os.path.exists(fb_dir) and os.path.exists(os.path.join(fb_dir, "crop_model.pkl")):
+        if os.path.exists(fb_dir) and _has_crop_model_file(fb_dir):
             return fb_dir, fb
     return fallback_dir, "v1"
 
@@ -239,43 +246,81 @@ WEIGHT_EROSION = 0.10
 
 
 def load_crop_artifacts(version: Optional[str] = None) -> Tuple[Any, Any, Any, str]:
-    """Loads and caches model artifacts by version. Maintains backward compatibility."""
+    """Loads and caches model artifacts by version. Supports native XGBoost JSON (v6) & legacy pkl."""
     model_dir, active_v = get_model_dir(version)
     if active_v in _MODEL_REGISTRY_CACHE:
         model, le, meta = _MODEL_REGISTRY_CACHE[active_v]
         return model, le, meta, active_v
 
+    json_model_path = os.path.join(model_dir, "crop_model_v6.json")
     model_path = os.path.join(model_dir, "crop_model.pkl")
+    classes_json_path = os.path.join(model_dir, "label_classes.json")
     encoder_path = os.path.join(model_dir, "label_encoder.pkl")
     meta_path = os.path.join(model_dir, "feature_metadata.json")
+    calib_path = os.path.join(model_dir, "calibration_params.json")
 
-    model = joblib.load(model_path) if os.path.exists(model_path) else None
-    if model is not None:
+    if os.path.exists(json_model_path):
+        model = xgb.XGBClassifier()
+        model.load_model(json_model_path)
         try:
             model.set_params(device="cpu")
         except Exception:
             pass
+    elif os.path.exists(model_path):
+        model = joblib.load(model_path)
+        try:
+            model.set_params(device="cpu")
+        except Exception:
+            pass
+    else:
+        model = None
 
-    le = joblib.load(encoder_path) if os.path.exists(encoder_path) else None
-    meta = None
+    if os.path.exists(classes_json_path):
+        from sklearn.preprocessing import LabelEncoder
+        with open(classes_json_path, "r", encoding="utf-8") as f:
+            cls_list = json.load(f)
+        le = LabelEncoder()
+        le.classes_ = np.array(cls_list, dtype=object)
+    else:
+        le = joblib.load(encoder_path) if os.path.exists(encoder_path) else None
+
+    meta = {}
     if os.path.exists(meta_path):
         with open(meta_path, "r", encoding="utf-8") as f:
             meta = json.load(f)
+    if os.path.exists(calib_path):
+        with open(calib_path, "r", encoding="utf-8") as f:
+            calib = json.load(f)
+            if isinstance(meta, dict):
+                meta["calibration"] = calib
 
-    _MODEL_REGISTRY_CACHE[active_v] = (model, le, meta)
-    return model, le, meta, active_v
+    _MODEL_REGISTRY_CACHE[active_v] = (model, le, meta if meta else None)
+    return model, le, (meta if meta else None), active_v
 
 
 def load_crop_v3_submodels(version: Optional[str] = None) -> Tuple[Optional[Any], Dict[str, Any], Dict[str, float], Dict[str, float]]:
-    """Loads V3 secondary submodels: Yield Regressor and Knowledge Base."""
+    """Loads V3+ secondary submodels: Yield Regressor (native JSON or pkl) and Knowledge Base."""
     model_dir, active_v = get_model_dir(version)
+    yield_json_log_path = os.path.join(model_dir, "yield_model_v6_log.json")
     yield_model_path = os.path.join(model_dir, "yield_model.pkl")
-    yield_model = joblib.load(yield_model_path) if os.path.exists(yield_model_path) else None
-    if yield_model is not None:
+
+    if os.path.exists(yield_json_log_path):
+        yield_model = xgb.XGBRegressor()
+        yield_model.load_model(yield_json_log_path)
+        yield_model._is_log1p_target = True
         try:
             yield_model.set_params(device="cpu")
         except Exception:
             pass
+    elif os.path.exists(yield_model_path):
+        yield_model = joblib.load(yield_model_path)
+        yield_model._is_log1p_target = False
+        try:
+            yield_model.set_params(device="cpu")
+        except Exception:
+            pass
+    else:
+        yield_model = None
 
     crop_kb = get_crop_knowledge_base()
 
@@ -533,9 +578,19 @@ def generate_crop_recommendation(
     feature_names = agri_features.FEATURE_COLUMNS
     feature_vec = np.array([[features_dict[col] for col in feature_names]], dtype=np.float32)
 
-    # 4. Model Inference
+    # 4. Model Inference (with optional V6 temperature scaling calibration)
     if crop_model is not None and label_encoder is not None:
-        raw_probs = crop_model.predict_proba(feature_vec)[0]
+        calib_temp = None
+        if isinstance(feature_meta, dict):
+            calib_temp = (feature_meta.get("calibration") or {}).get("temperature")
+        if calib_temp is not None and float(calib_temp) > 0:
+            logits = crop_model.predict(feature_vec, output_margin=True)[0]
+            scaled = logits / float(calib_temp)
+            shifted = scaled - np.max(scaled)
+            exp_vals = np.exp(shifted)
+            raw_probs = exp_vals / np.sum(exp_vals)
+        else:
+            raw_probs = crop_model.predict_proba(feature_vec)[0]
         classes = list(label_encoder.classes_)
     else:
         classes = list(CROP_ECOLOGICAL_RULES.keys())
@@ -570,6 +625,8 @@ def generate_crop_recommendation(
             try:
                 yield_feat_vec = feature_vec[0].tolist() + [1.0 if d == f"crop_is_{crop_name}" else 0.0 for d in crop_dummies_cols]
                 est_raw = float(yield_model.predict(np.array([yield_feat_vec], dtype=np.float32))[0])
+                if getattr(yield_model, "_is_log1p_target", False):
+                    est_raw = float(np.expm1(max(0.0, min(20.0, est_raw))))
                 est_yield = round(max(0.1, est_raw), 2)
                 p90 = max(0.5, crop_p90.get(crop_name, 3.0))
                 rel_yield_pct = int(round(np.clip(est_yield / p90, 0.05, 1.0) * 100))

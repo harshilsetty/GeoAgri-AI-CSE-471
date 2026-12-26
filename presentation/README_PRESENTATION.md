@@ -171,3 +171,4 @@
 5. **Soil Pedology Database:** ISRIC — World Soil Information (2021). *SoilGrids 250m 2.0: Global gridded soil information*.
 6. **Meteorological Reanalysis & Forecasts:** Zippenfenig, P. (2023). *Open-Meteo.com Weather API*.
 7. **Academic Course Repository:** *GeoAgri-AI — CSE 471 Deep Learning for Computer Vision Project Repository*. https://github.com/harshilsetty/GeoAgri-AI-CSE-471
+
