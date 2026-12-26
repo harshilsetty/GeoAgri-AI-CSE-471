@@ -48,3 +48,37 @@ def test_reject_oversized_upload():
         files={"image": ("huge.jpg", oversized, "image/jpeg")},
     )
     assert resp.status_code == 413
+
+
+def test_metrics_endpoints():
+    r_json = client.get("/metrics")
+    assert r_json.status_code == 200
+    data = r_json.json()
+    assert data["total_requests"] >= 1
+    assert "p50" in data["latency_ms"] and "p95" in data["latency_ms"]
+
+    r_prom = client.get("/metrics/prometheus")
+    assert r_prom.status_code == 200
+    assert "geoagri_requests_total" in r_prom.text
+
+
+def test_crop_v6_endpoint():
+    resp = client.get("/api/agriculture/recommend?lat=15.335&lon=76.46&season=Kharif&topK=3&modelVersion=v6")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["model"]["version"] == "v6"
+    assert len(body["recommendations"]) == 3
+
+
+def test_landslide_resunet16_sample_endpoint():
+    ckpt = ROOT / "models" / "segmentation" / "landslide4sense_resunet16_v2_full_best.pt"
+    sample = ROOT / "datasets" / "external" / "landslide4sense_945" / "images" / "test" / "image_1.h5"
+    if not (ckpt.exists() and sample.exists()):
+        return  # Skip gracefully in CI where large .pt/.h5 are gitignored
+    resp = client.get("/api/segmentation/landslide/sample?patch_id=1&threshold=0.60")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert "ResUNet16" in body["model"]
+    assert body["images"]["pixel_mask_overlay"].startswith("data:image/png;base64,")
+    assert body["images"]["probability_heatmap"].startswith("data:image/png;base64,")
+    assert 0.0 <= body["landslide_pixel_percent"] <= 100.0

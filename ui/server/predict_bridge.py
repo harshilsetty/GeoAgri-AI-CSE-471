@@ -993,6 +993,7 @@ def recommend_crops(
     vegetation_ratio: float = 0.35,
     api_key: str = "",
     top_k: int = 5,
+    model_version: str | None = None,
 ):
     import agri_inference
 
@@ -1003,6 +1004,7 @@ def recommend_crops(
         vegetation_ratio=vegetation_ratio,
         api_key=api_key,
         top_k=top_k,
+        model_version=model_version,
     )
 
 
