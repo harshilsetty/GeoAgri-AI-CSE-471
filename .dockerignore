@@ -1,0 +1,14 @@
+.git
+.venv
+venv
+__pycache__
+*.pyc
+datasets/
+runs/
+artifacts/
+ui/node_modules
+ui/.next
+presentation/
+*.mp4
+*.zip
+*.rar

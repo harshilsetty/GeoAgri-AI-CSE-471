@@ -1,0 +1,30 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: geoagri-backend
+    ports:
+      - "8000:8000"
+    environment:
+      - GEOAGRI_ALLOWED_ORIGINS=http://localhost:3000,http://127.0.0.1:3000
+      - GEO_AI_CROP_MODEL_VERSION=v6
+      - GEOAGRI_VISION_SLOT=production_vision
+    volumes:
+      - ./runs:/app/runs:ro
+      - ./artifacts:/app/artifacts
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    container_name: geoagri-frontend
+    ports:
+      - "3000:3000"
+    environment:
+      - PREDICT_BACKEND_URL=http://backend:8000
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped

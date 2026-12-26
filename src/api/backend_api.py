@@ -1,11 +1,28 @@
 import json
+import logging
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+
+logger = logging.getLogger("geoagri.api")
+if not logger.handlers:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+
+MAX_UPLOAD_BYTES = int(os.getenv("GEOAGRI_MAX_UPLOAD_BYTES", str(10 * 1024 * 1024)))  # 10 MB
+_IMAGE_MAGIC_PREFIXES = (
+    b"\xff\xd8\xff",       # JPEG
+    b"\x89PNG\r\n\x1a\n",  # PNG
+    b"RIFF",               # WEBP
+    b"BM",                 # BMP
+    b"II*\x00",            # TIFF (LE)
+    b"MM\x00*",            # TIFF (BE)
+)
 
 
 _CUR = Path(__file__).resolve()
@@ -34,7 +51,42 @@ from predict_bridge import (  # noqa: E402
 )
 
 
-app = FastAPI(title="GeoAgri-AI Agricultural Intelligence Backend", version="1.0.0")
+app = FastAPI(title="GeoAgri-AI Agricultural Intelligence Backend", version="1.1.0")
+
+_allowed_origins = [
+    o.strip()
+    for o in os.getenv("GEOAGRI_ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",")
+    if o.strip()
+]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_allowed_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def add_process_time_and_log(request: Request, call_next):
+    t0 = time.perf_counter()
+    response = await call_next(request)
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    response.headers["X-Process-Time-Ms"] = str(elapsed_ms)
+    logger.info("method=%s path=%s status=%s elapsed_ms=%.2f", request.method, request.url.path, response.status_code, elapsed_ms)
+    return response
+
+
+def _validate_image_bytes(image_bytes: bytes) -> None:
+    if not image_bytes:
+        raise HTTPException(status_code=400, detail={"error": "Uploaded image file is empty"})
+    if len(image_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail={"error": f"Image exceeds maximum allowed size ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB)"},
+        )
+    if not any(image_bytes.startswith(sig) for sig in _IMAGE_MAGIC_PREFIXES):
+        raise HTTPException(status_code=400, detail={"error": "Invalid or unsupported image file signature"})
 
 
 def _to_bool(value: Any) -> bool:
@@ -68,6 +120,20 @@ def _validated_probability(raw_probability: Any, context: str) -> float:
 @app.get("/")
 def health() -> dict[str, Any]:
     return {"ok": True}
+
+
+@app.get("/debug/system")
+def debug_system() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "version": "1.1.0",
+        "artifacts": {
+            "erosion_native_json": (ROOT / "artifacts" / "terrain_erosion_v2" / "erosion_model_native.json").exists(),
+            "crop_v6_json": (ROOT / "models" / "crop" / "v6" / "crop_model_v6.json").exists(),
+            "landslide_resunet16_v2_full": (ROOT / "models" / "segmentation" / "landslide4sense_resunet16_v2_full_best.pt").exists(),
+        },
+        "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
+    }
 
 
 @app.get("/debug/model")
@@ -180,6 +246,7 @@ async def api_predict(request: Request, action: str = Query("predict")):
             raise HTTPException(status_code=400, detail={"error": "At least one point is required"})
 
         image_bytes = await image.read()
+        _validate_image_bytes(image_bytes)
         tmp_path = None
         try:
             with tempfile.NamedTemporaryFile(delete=False, suffix=Path(str(image.filename or "upload.jpg")).suffix or ".jpg") as tmp:
@@ -236,6 +303,7 @@ async def api_predict(request: Request, action: str = Query("predict")):
         raise HTTPException(status_code=400, detail={"error": "Image file is required"})
 
     image_bytes = await image.read()
+    _validate_image_bytes(image_bytes)
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=Path(str(image.filename or "upload.jpg")).suffix or ".jpg") as tmp:
